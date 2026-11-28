@@ -19,7 +19,12 @@ class Fault(ValueError):
 
 
 class VenueError(Fault):
-    def __init__(self, code, status):
+    def __init__(self, code, status, retry_after=None, message=None):
+        self.definite_order_reject = code == -2010 and message in (
+            "Market is closed.", "Account has insufficient balance for requested action.",
+            "This account may not place or cancel orders.",
+        )
+        self.retry_after = retry_after
         self.code = code
         self.status = status
         super().__init__(f"Exchange returned HTTP {status}, Binance error {code}.")
@@ -28,6 +33,11 @@ class VenueError(Fault):
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+def require_spot_trading(account):
+    if not account["canTrade"] or account["accountType"] != "SPOT":
+        raise Fault("Account is unavailable for Spot trading.")
 
 
 class Binance:
@@ -62,10 +72,12 @@ class Binance:
                 return json.load(res)
         except HTTPError as error:
             try:
-                code = json.loads(error.read())["code"]
+                payload = json.loads(error.read())
+                code, message = payload["code"], payload.get("msg")
             except (ValueError, KeyError, TypeError):
-                code = None
-            raise VenueError(code, error.code) from None
+                code, message = None, None
+            retry = error.headers.get("Retry-After", "") if error.headers else ""
+            raise VenueError(code, error.code, int(retry) if retry.isascii() and retry.isdigit() and len(retry) <= 10 else None, message) from None
         except URLError as error:
             reason = error.reason
             if isinstance(reason, socket.gaierror):
@@ -83,10 +95,13 @@ class Binance:
     def quote(self, symbol):
         return self.request("GET", "ticker/bookTicker", {"symbol": symbol})
 
+    def identity(self):
+        """Read-only order recovery also works when trading is disabled on an account."""
+        return str(self.request("GET", "account", signed=True)["uid"])
+
     def account(self):
         account = self.request("GET", "account", signed=True)
-        if not account["canTrade"] or account["accountType"] != "SPOT":
-            raise Fault("Account is unavailable for Spot trading.")
+        require_spot_trading(account)
         return str(account["uid"]), {b["asset"]: b["free"] for b in account["balances"]}
 
     @staticmethod

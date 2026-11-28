@@ -8,6 +8,7 @@ import time
 from engine import SYMBOLS, Fault
 from foundation import ingest_quote, sync_fills, snapshot, export_postgres, set_health
 from depth import DepthSession
+from reconciliation import reconcile
 
 STREAM_HOST = {"paper":"wss://data-stream.binance.vision", "live":"wss://data-stream.binance.vision",
                "testnet":"wss://stream.testnet.binance.vision"}
@@ -53,7 +54,12 @@ async def consume(ws, journal, service, stale_seconds=10, interval=10, max_event
 
 def service(journal, venue, report):
     try:
-        sync_fills(journal,venue)
+        recovery = reconcile(journal, venue)
+        if recovery["outstanding_count"]:
+            report({"event": "order_recovery_pending", **recovery})
+        if time.time() < float(journal.config("recovery_throttle", "0")):
+            raise Fault("Exchange requested a recovery cooldown.")
+        sync_fills(journal,venue,incremental=True)
         state = snapshot(journal,venue)
         set_health(journal,"portfolio","ready")
         report({"event":"portfolio_snapshot", "equity_USDT":state["equity_USDT"], "fills":state["fills"]})

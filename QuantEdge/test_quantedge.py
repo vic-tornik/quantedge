@@ -31,6 +31,9 @@ class Venue:
                         dict(filterType="PRICE_FILTER", minPrice="0.01", maxPrice="10000", tickSize="0.01"),
                         dict(filterType="MIN_NOTIONAL", minNotional="5")]), self.book
 
+    def identity(self):
+        return self.uid
+
     def account(self):
         return self.uid, {"USDT": "100", "BTC": "1"}
 
@@ -38,7 +41,8 @@ class Venue:
         self.sent += 1
         self.result = dict(clientOrderId=ticket["id"], symbol=ticket["symbol"], side=ticket["side"],
                            origQty=ticket["qty"], price=ticket["price"], type="LIMIT", timeInForce="IOC",
-                           executedQty=ticket["qty"], status="FILLED")
+                           executedQty=ticket["qty"], status="FILLED", orderId=self.sent,
+                           cummulativeQuoteQty=str(D(ticket["qty"]) * D(ticket["price"])))
         if self.mode == "timeout":
             raise Fault("Timeout")
         if self.mode == "reject":

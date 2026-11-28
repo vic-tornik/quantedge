@@ -29,7 +29,7 @@ def calculate(fills, balances, marks):
                 issues.append("A sale includes inventory whose acquisition cost is unknown.")
                 p["quantity"], p["cost"] = D(0), D(0)
             else:
-                basis = p["cost"] * removed / p["quantity"]
+                basis = p["cost"] if removed == p["quantity"] else p["cost"] * removed / p["quantity"]
                 realized += quote - (fee if asset == "USDT" else D(0)) - basis
                 p["quantity"] -= removed
                 p["cost"] -= basis

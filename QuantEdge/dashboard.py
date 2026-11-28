@@ -7,9 +7,15 @@ import json
 import time
 from urllib.parse import urlsplit
 
+from reconciliation import pending
 from engine import ACTIVE
 from foundation import market_view, latest_snapshot, health_view
 from depth import depth_view
+from risk import strategy_report
+from strategy_runner import events as signal_events, profiles as strategy_profiles
+from loss_limits import status as loss_status
+from strategy_cash import report as cash_report
+from account_audit import status as account_audit_status
 
 
 def page(journal):
@@ -17,13 +23,61 @@ def page(journal):
         return escape(str(value))
 
     orders = journal.history()
+    strategy_tags = dict(journal.db.execute("SELECT ticket,strategy FROM ticket_strategies"))
+    report = strategy_report(journal)
+    strategies_html = "<p class=sub>Configured exposure caps · " + esc(journal.config("risk_caps","{}")) + "</p>"
+    strategies_html += "<div class=table-wrap><table style='min-width:500px'><thead><tr><th>Strategy</th><th>Tracked BTC</th><th>Tracked ETH</th><th>Realized P&amp;L · USDT</th></tr></thead><tbody>"
+    for name, state in report["strategies"].items():
+        strategies_html += (f"<tr><td>{esc(name)}</td><td>{esc(state['positions']['BTC']['quantity'])}</td>"
+                            f"<td>{esc(state['positions']['ETH']['quantity'])}</td>"
+                            f"<td>{esc(state['realized_USDT'] if state['realized_USDT'] is not None else 'Unavailable')}</td></tr>")
+    strategies_html += "</tbody></table></div><p class=note>Recorded fills only. Untagged legacy orders belong to manual.</p>"
+    if report["incomplete_tickets"]:
+        strategies_html += "<p class=note>Reconcile missing fill records before relying on strategy totals.</p>"
+    if journal.mode == "paper":
+        cash = cash_report(journal)
+        if cash["allocations_USDT"]:
+            strategies_html += f"<h3>Paper cash</h3><p>Unallocated USDT · {esc(cash['unallocated_USDT'])}</p>"
+            strategies_html += ("<div class=table-wrap><table><thead><tr><th>Strategy</th>"
+                                "<th>Cash · USDT</th><th>Equity at bid · USDT</th></tr></thead><tbody>")
+            for name, available in cash["allocations_USDT"].items():
+                state = report["strategies"].get(name, {})
+                equity = state.get("equity_USDT") if state.get("cash_USDT") == available else None
+                strategies_html += (f"<tr><td>{esc(name)}</td><td>{esc(available)}</td>"
+                                    f"<td>{esc(equity if equity is not None else 'Unavailable')}</td></tr>")
+            strategies_html += "</tbody></table></div>"
+        saved = strategy_profiles(journal)
+        recent = signal_events(journal, 10)
+        if saved:
+            strategies_html += "<h3>Paper strategy settings</h3><div class=table-wrap><table>"
+            strategies_html += ("<thead><tr><th>Market</th><th>Strategy</th><th>Budget · USDT</th>"
+                                "<th>Fill model</th><th>State</th></tr></thead><tbody>")
+            for item in saved:
+                label = "Enabled" if item["enabled"] else "Disabled"
+                strategies_html += (f"<tr><td>{esc(item['symbol'])}</td><td>{esc(item['strategy'])}</td>"
+                                    f"<td>{esc(item['budget'])}</td><td>{esc(item['liquidity'])}</td><td>{label}</td></tr>")
+            strategies_html += "</tbody></table></div>"
+        if recent:
+            strategies_html += ("<h3>Recent signal decisions</h3><div class=table-wrap><table>"
+                                "<thead><tr><th>Candle open · UTC</th><th>Market</th><th>Strategy</th>"
+                                "<th>Signal</th><th>Outcome</th><th>Detail</th></tr></thead><tbody>")
+            for item in recent:
+                candle = datetime.fromtimestamp(item["bar_ms"]/1000, timezone.utc).strftime("%d %b %H:%M")
+                strategies_html += (f"<tr><td>{esc(candle)}</td><td>{esc(item['symbol'])}</td>"
+                                    f"<td>{esc(item['strategy'])}</td><td>{esc(item['signal'])}</td>"
+                                    f"<td>{esc(item['outcome'])}</td><td>{esc(item['detail'] or '—')}</td></tr>")
+            strategies_html += "</tbody></table></div>"
     paused = journal.config("paused") == "1"
     rows = []
     for order in orders:
         executed = "—"
+        receipt = {}
         if order["result"]:
             try:
-                executed = json.loads(order["result"]).get("executedQty", "—")
+                parsed = json.loads(order["result"])
+                if isinstance(parsed,dict):
+                    receipt = parsed
+                executed = receipt.get("executedQty", "—")
             except (AttributeError, ValueError):
                 pass
         created = datetime.fromtimestamp(order["created"], timezone.utc).strftime("%d %b %Y, %H:%M:%S")
@@ -33,12 +87,14 @@ def page(journal):
         rows.append(
             f"<tr><td>{esc(created)}</td><td class=pair>{esc(order['symbol'])}</td>"
             f"<td><span class='{side_class}'>{esc(order['side'])}</span></td>"
-            f"<td>{esc(order['qty'])}</td><td>{esc(order['price'])}</td>"
-            f"<td>{esc(executed)}</td><td><span class='badge {state_class}'>{esc(status.replace('_', ' '))}</span></td>"
+            f"<td>{esc(strategy_tags.get(order['id'],'manual'))}</td><td>{esc(order['qty'])}</td><td>{esc(order['price'])}</td>"
+            f"<td>{esc(executed)}</td><td>{esc(receipt.get('average_price') or '—')}</td>"
+            f"<td>{esc(receipt.get('slippage_bps') or '—')}</td><td>{esc(receipt.get('source','—'))}</td>"
+            f"<td><span class='badge {state_class}'>{esc(status.replace('_', ' '))}</span></td>"
             f"<td><code>{esc(order['id'])}</code></td></tr>"
         )
     rows_html = "".join(rows) or (
-        "<tr><td colspan=8><div class=empty><strong>No orders yet</strong>"
+        "<tr><td colspan=12><div class=empty><strong>No orders yet</strong>"
         "<span>Your order tickets will appear here after you create a preview.</span></div></td></tr>"
     )
     balances = ""
@@ -49,7 +105,7 @@ def page(journal):
     else:
         balances = ("<div class=account-note>Exchange balances are available in your terminal with "
                     f"<code>python quantedge.py --mode {esc(journal.mode)} balance</code>.</div>")
-    attention = sum(1 for item in orders if item["status"] in ACTIVE)
+    attention = len(pending(journal))
     quotes = market_view(journal)
     market_rows = ""
     for quote in quotes:
@@ -109,16 +165,57 @@ def page(journal):
                     balances += f"<div class=balance><span>{esc(asset)}</span><strong>{esc(quantity)}</strong><small>Free + locked · snapshot balance</small></div>"
             if not balances:
                 balances = "<p>No nonzero balances in the latest snapshot.</p>"
+    loss = loss_status(journal)
+    observation = loss["last_observation"]
+    breaker_html = ""
+    if loss["limits"]:
+        loss_label = "New buys blocked" if loss["buy_hold"] else (
+            "Monitoring" if observation else "Awaiting equity observation")
+        breaker_html = ("<section class=card style='margin-top:14px'><h2>Loss controls</h2>"
+                        f"<p>{loss_label}</p><div class=grid>")
+        for key, label, unit in (("daily_loss_USDT", "UTC daily loss", "USDT"),
+                                 ("drawdown_pct", "Peak drawdown", "%")):
+            if key in loss["limits"]:
+                value = observation.get(key)
+                metric = f"{Decimal(value):.4f} {unit}" if value is not None else "—"
+                breaker_html += (f"<div><div class=label>{label}</div><div class=metric>{metric}</div>"
+                                 f"<div class=sub>Limit {esc(loss['limits'][key])} {unit}</div></div>")
+        breaker_html += "</div>"
+        if observation:
+            age = max(0, int(time.time()-observation["observed_at"]))
+            breaker_html += f"<p class=note>Last valid equity observation {age}s ago</p>"
+        breaker_html += "</section>"
+    audit_html = ""
+    if journal.mode != "paper":
+        audit = account_audit_status(journal)
+        sample = audit["latest"]
+        if sample:
+            states = {"matched": "Balances matched", "drift": "Balance differences detected",
+                      "ledger_pending": "Fill verification pending"}
+            age = max(0, int(time.time()-sample["checked_at"]))
+            audit_html = (f"<section class=card style='margin-top:14px'><h2>Account reconciliation</h2>"
+                          f"<p>{states[sample['state']]} · {esc(audit['policy'])}</p>"
+                          f"<p class=sub>Last comparison {age}s ago</p>")
+            if audit["sample_predates_order"]:
+                audit_html += "<p class=note>A newer local order needs a fresh comparison.</p>"
+            if sample["differences"]:
+                audit_html += ("<div class=table-wrap><table><thead><tr><th>Asset</th><th>Expected</th>"
+                               "<th>Observed</th><th>Difference</th></tr></thead><tbody>")
+                for asset, delta in sample["differences"].items():
+                    audit_html += (f"<tr><td>{esc(asset)}</td><td>{esc(delta['expected'])}</td>"
+                                   f"<td>{esc(delta['actual'])}</td><td>{esc(delta['delta'])}</td></tr>")
+                audit_html += "</tbody></table></div>"
+            audit_html += "</section>"
     guidance = ""
     if attention:
         guidance = (
             "<div class='notice' role='status'><strong>Order status needs attention</strong>"
-            "<span>Use the ticket ID with the status command to query the exchange before submitting another order.</span>"
-            f"<code>python quantedge.py --mode {esc(journal.mode)} status TICKET_ID</code></div>"
+            "<span>Check outstanding tickets and the next scheduled lookup for each order.</span>"
+            f"<code>python quantedge.py --mode {esc(journal.mode)} reconcile</code></div>"
         )
     mode = esc(journal.mode.upper())
-    state = "Paused" if paused else "Enabled"
-    state_class = "warn" if paused else "good"
+    state = "Paused" if paused else "On hold" if attention else "Enabled"
+    state_class = "warn" if paused or attention else "good"
     now = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M:%S UTC")
     html = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -146,27 +243,31 @@ h1{font-size:clamp(30px,4vw,46px);letter-spacing:-.045em;line-height:1.1;margin:
 <div class="refresh">Journal updated <span>__NOW__</span>Refreshes every 5 seconds</div></div>
 <section class="grid" aria-label="Account status">
 <div class="card"><div class="label">Order submissions</div><div class="metric"><span class="dot __DOT__"></span>__STATE__</div><div class="sub">Current mode · __MODE__</div></div>
-<div class="card"><div class="label">Orders requiring attention</div><div class="metric">__ATTENTION__</div><div class="sub">Within the latest 100 tickets</div></div>
+<div class="card"><div class="label">Orders requiring attention</div><div class="metric">__ATTENTION__</div><div class="sub">Across the entire journal</div></div>
 <div class="card"><div class="label">Recent tickets</div><div class="metric">__COUNT__</div><div class="sub">Latest 100 journal entries</div></div></section>
 __GUIDANCE__
+__AUDIT__
+__LOSS__
 <section class="card" style="margin-top:14px"><div class="section-title"><div><h2>Portfolio</h2><p>Wallet valuation and recorded-fill accounting</p></div></div>__PORTFOLIO__</section>
 <section class="card" style="margin-top:14px"><div class="section-title"><div><h2>Market stream</h2><p>Binance best bid and ask · collector freshness</p></div></div>
 <div class="table-wrap"><table style="min-width:550px"><thead><tr><th>Market</th><th>Bid · USDT</th><th>Ask · USDT</th><th>Feed</th><th>Received</th></tr></thead><tbody>__MARKET__</tbody></table></div></section>
 <div class="content"><section class="card"><div class="section-title"><div><h2>Order activity</h2><p>Last known order status from the local journal</p></div><span class="count">Latest 100</span></div>
-<div class="table-wrap"><table><thead><tr><th>Created · UTC</th><th>Market</th><th>Side</th><th>Quantity</th><th>Limit · USDT</th><th>Executed</th><th>Status</th><th>Ticket ID</th></tr></thead><tbody>__ROWS__</tbody></table></div></section>
+<div class="table-wrap"><table><thead><tr><th>Created · UTC</th><th>Market</th><th>Side</th><th>Strategy</th><th>Quantity</th><th>Limit · USDT</th><th>Executed</th><th>Average · USDT</th><th>Simulated slip · bps</th><th>Fill source</th><th>Status</th><th>Ticket ID</th></tr></thead><tbody>__ROWS__</tbody></table></div></section>
 <aside class="card"><div class="section-title"><div><h2>Available balances</h2><p>__BALANCE_LABEL__</p></div></div>__BALANCES__
 <div class="note">Orders and exchange balances are managed in the QuantEdge terminal. Exchange order status is updated when you run the status command.</div></aside></div>
 <section class="card" style="margin-top:14px"><div class="section-title"><div><h2>Collector health</h2><p>Last reported component state</p></div></div>__HEALTH__</section>
 <div class="depth-grid">__DEPTH__</div>
+<section class=card style="margin-top:14px"><div class=section-title><div><h2>Strategy allocation</h2></div></div>__STRATEGIES__</section>
 <p class="footer">Local journal · Read-only dashboard</p></main></div></body></html>"""
     replacements = {
         "__MODE__": mode, "__NOW__": now, "__DOT__": state_class,
-        "__STATE__": state, "__ATTENTION__": str(attention), "__COUNT__": str(len(orders)),
+        "__AUDIT__": audit_html, "__LOSS__": breaker_html, "__STATE__": state, "__ATTENTION__": str(attention), "__COUNT__": str(len(orders)),
         "__ROWS__": rows_html, "__BALANCES__": balances,
         "__GUIDANCE__": guidance,
         "__MARKET__": market_rows, "__PORTFOLIO__": portfolio_html,
         "__HEALTH__": health_html,
         "__DEPTH__": depth_html,
+        "__STRATEGIES__": strategies_html,
         "__BALANCE_LABEL__": "Paper wallet" if journal.mode == "paper" else "Latest account snapshot",
     }
     for key, value in replacements.items():
@@ -174,10 +275,11 @@ __GUIDANCE__
     return html
 
 
-def serve(journal):
+def serve(journal, port=8765):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.headers.get("Host") not in ("localhost:8765", "127.0.0.1:8765") or urlsplit(self.path).path != "/":
+            bound_port = self.server.server_port
+            if self.headers.get("Host") not in (f"localhost:{bound_port}", f"127.0.0.1:{bound_port}") or urlsplit(self.path).path != "/":
                 self.send_error(404)
                 return
             data = page(journal).encode()
@@ -189,8 +291,8 @@ def serve(journal):
             self.end_headers()
             self.wfile.write(data)
 
-    with HTTPServer(("127.0.0.1", 8765), Handler) as server:
-        print(f"QuantEdge {journal.mode} dashboard at http://127.0.0.1:8765 (Ctrl+C to close)", flush=True)
+    with HTTPServer(("127.0.0.1", port), Handler) as server:
+        print(f"QuantEdge {journal.mode} dashboard at http://127.0.0.1:{server.server_port} (Ctrl+C to close)", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

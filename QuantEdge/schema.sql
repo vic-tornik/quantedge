@@ -21,3 +21,21 @@ CREATE TABLE IF NOT EXISTS qe_depth_events(
  scope TEXT NOT NULL,id BIGINT NOT NULL,symbol TEXT NOT NULL,kind TEXT NOT NULL,
  received DOUBLE PRECISION NOT NULL,payload JSONB NOT NULL,PRIMARY KEY(scope,id));
 CREATE TABLE IF NOT EXISTS qe_depth_cursors(scope TEXT PRIMARY KEY,event_id BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS qe_ticket_models(scope TEXT NOT NULL,ticket TEXT NOT NULL,liquidity TEXT NOT NULL,PRIMARY KEY(scope,ticket));
+CREATE TABLE IF NOT EXISTS qe_ticket_strategies(scope TEXT NOT NULL,ticket TEXT NOT NULL,strategy TEXT NOT NULL,PRIMARY KEY(scope,ticket));
+CREATE TABLE IF NOT EXISTS qe_risk_config(scope TEXT PRIMARY KEY,caps JSONB NOT NULL);
+CREATE TABLE IF NOT EXISTS qe_loss_risk(scope TEXT PRIMARY KEY,limits JSONB NOT NULL,observation JSONB NOT NULL);
+CREATE TABLE IF NOT EXISTS qe_strategy_profiles(
+ scope TEXT NOT NULL,symbol TEXT NOT NULL,strategy TEXT NOT NULL,budget NUMERIC NOT NULL,
+ liquidity TEXT NOT NULL,enabled INTEGER NOT NULL,PRIMARY KEY(scope,symbol,strategy));
+CREATE TABLE IF NOT EXISTS qe_strategy_events(
+ scope TEXT NOT NULL,id BIGINT NOT NULL,symbol TEXT NOT NULL,strategy TEXT NOT NULL,
+ bar_ms BIGINT NOT NULL,bar_close NUMERIC NOT NULL,signal TEXT NOT NULL,outcome TEXT NOT NULL,
+ ticket TEXT,detail TEXT,budget NUMERIC NOT NULL,liquidity TEXT NOT NULL,evaluated_at DOUBLE PRECISION NOT NULL,
+ PRIMARY KEY(scope,id));
+CREATE TABLE IF NOT EXISTS qe_strategy_cash(
+ scope TEXT NOT NULL,strategy TEXT NOT NULL,free NUMERIC NOT NULL,PRIMARY KEY(scope,strategy));
+CREATE TABLE IF NOT EXISTS qe_strategy_cash_entries(
+ scope TEXT NOT NULL,id BIGINT NOT NULL,strategy TEXT NOT NULL,kind TEXT NOT NULL,
+ delta NUMERIC NOT NULL,free_after NUMERIC NOT NULL,ticket TEXT,created DOUBLE PRECISION NOT NULL,
+ PRIMARY KEY(scope,id));

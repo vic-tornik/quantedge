@@ -46,13 +46,16 @@ def verify(desk, args, report):
 
 def verify_receipt(desk, oid):
     # Explicitly query the exchange even when the local journal already has a terminal receipt.
+    ticket = desk.j.row(oid)
+    if ticket["sent"] is None or ticket["status"] == "REJECTED":
+        raise Fault("Choose a dispatched Testnet ticket with a possible exchange receipt.")
+    if desk.venue.identity() != ticket["uid"]:
+        raise Fault("Use the Testnet account that submitted this ticket.")
+    receipt = desk.venue.lookup(ticket)
     with desk.j.lock():
-        ticket = desk.j.row(oid)
-        if ticket["sent"] is None or ticket["status"] == "REJECTED":
-            raise Fault("Choose a dispatched Testnet ticket with a possible exchange receipt.")
-        if desk.account()[0] != ticket["uid"]:
-            raise Fault("Use the Testnet account that submitted this ticket.")
-        receipt = desk.venue.lookup(ticket)
+        current = desk.j.row(oid)
+        if current != ticket:
+            raise Fault("Ticket changed during receipt verification. Retry with the same ID.")
         if ticket["status"] in TERMINAL:
             original = json.loads(ticket["result"])
             if (any(receipt[k] != original[k] for k in ("orderId","clientOrderId","symbol","side",

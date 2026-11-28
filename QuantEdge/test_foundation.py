@@ -1,15 +1,15 @@
 import asyncio
 import json
 import os
-from pathlib import Path
 import tempfile
 import time
 import unittest
+from decimal import Decimal as D
 from unittest.mock import Mock, patch
 
 from collector import consume, collect
 from dashboard import page
-from engine import Journal, Fault
+from engine import Desk, Journal, Fault
 from foundation import ingest_quote, market_view, snapshot, sync_fills, export_postgres
 from portfolio import calculate
 
@@ -39,7 +39,7 @@ async def immediate(awaitable, timeout):
 
 class FoundationTests(unittest.TestCase):
     def setUp(self):
-        self.folder=tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent.parent/"work")
+        self.folder=tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.j=Journal("paper",self.folder.name)
         self.addCleanup(self.j.db.close)
@@ -105,7 +105,7 @@ class FoundationTests(unittest.TestCase):
             receipt=json.dumps(dict(orderId=1,executedQty=".05"))
             j.db.execute("INSERT INTO orders VALUES('q2','BTCUSDT','BUY','.08','100',1,1,'EXPIRED','42',?)",(receipt,))
             venue=Mock()
-            venue.account.return_value=("42",{})
+            venue.identity.return_value="42"
             venue.request.return_value=[dict(id=2,orderId=1,symbol="BTCUSDT",isBuyer=True,qty=".05",quoteQty="5",
                                             commission=".005",commissionAsset="USDT",time=1000)]
             sync_fills(j,venue)
@@ -159,6 +159,15 @@ class PostgresIntegration(unittest.TestCase):
     setUp = FoundationTests.setUp
     def test_export_retry_and_restart(self):
         from depth import record_depth
+        from risk import configure
+        configure(self.j, daily_loss="2")
+        from strategy_cash import transfer
+        transfer(self.j, "breakout", "FUND", "11")
+        from strategy_runner import configure as configure_strategy, evaluate
+        from test_quantedge import Venue
+        profile = configure_strategy(self.j, "BTCUSDT", "breakout", enabled=1)
+        bars = [(i*60000, D(100), D(100)) for i in range(21)]
+        evaluate(Desk(self.j, Venue()), profile, bars, None, True)
         record_depth(self.j,"BTCUSDT","snapshot",{"lastUpdateId":1,"bids":[],"asks":[]})
         ingest_quote(self.j,event())
         snapshot(self.j)
@@ -170,6 +179,15 @@ class PostgresIntegration(unittest.TestCase):
             self.assertEqual(pg.execute("SELECT count(*) FROM qe_market_events WHERE scope=%s",(key,)).fetchone()[0],1)
             self.assertEqual(pg.execute("SELECT count(*) FROM qe_balances WHERE scope=%s",(key,)).fetchone()[0],3)
             self.assertEqual(pg.execute("SELECT count(*) FROM qe_depth_events WHERE scope=%s",(key,)).fetchone()[0],1)
+            limits, observation = pg.execute("SELECT limits,observation FROM qe_loss_risk WHERE scope=%s",(key,)).fetchone()
+            self.assertEqual(limits, {"daily_loss_USDT":"2"})
+            self.assertEqual(observation["opening_USDT"], "100")
+            cash = pg.execute("SELECT strategy,free FROM qe_strategy_cash WHERE scope=%s",(key,)).fetchall()
+            self.assertEqual(cash,[("breakout",D(11))])
+            ledger = pg.execute("SELECT kind,delta FROM qe_strategy_cash_entries WHERE scope=%s",(key,)).fetchall()
+            self.assertEqual(ledger,[("FUND",D(11))])
+            self.assertEqual(pg.execute("SELECT outcome FROM qe_strategy_events WHERE scope=%s",(key,)).fetchall(),[("HOLD",)])
+            self.assertEqual(pg.execute("SELECT enabled FROM qe_strategy_profiles WHERE scope=%s",(key,)).fetchall(),[(1,)])
         reopened=Journal("paper",self.folder.name)
         try:
             self.assertEqual(export_postgres(reopened,os.environ["QE_TEST_POSTGRES_DSN"]),first)

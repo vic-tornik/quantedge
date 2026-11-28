@@ -1,4 +1,232 @@
-# QuantEdge Spot 0.7
+# QuantEdge Spot 0.16
+
+## Execution preflight and database concurrency
+
+The order engine fetches exchange balances, market rules and the executable quote before opening the SQLite write transaction. Testnet receipt verification also performs its exchange reads outside the transaction. A slow REST response leaves the collector free to persist incoming market events. When an exchange buy needs full balances, a single signed account response supplies free cash, locked balances, account reconciliation and the inputs for exposure and loss checks.
+
+At reservation time QuantEdge rechecks the ticket, pause, account identity, current wallet policy and daily usage. Paper submissions take the latest local cash and strategy allocations after obtaining the quote. Exchange submissions reject samples that overlap another local order reservation. If wallet requirements changed while preflight ran, the existing ticket can be submitted again while it is still a valid preview. Both the account and market samples must be at most five seconds old when reservation completes. The clock for each sample starts before its corresponding request. A slow request can therefore cause a preview to remain unsubmitted.
+
+The journal commits the `SENDING` reservation before placing the exchange order. The retry rule for a preview only applies before that boundary. After reservation, use status or reconciliation to determine the outcome. The database is still the local coordination point and can contend with other local writers.
+
+All 118 tests passed from the extracted release with pinned dependencies and PostgreSQL 16.2. Tests verified that quotes could be written during account lookups, quote requests and Testnet receipt verification. They also exercised concurrent order invalidation, risk policy changes, a pause during preflight and stale data. These tests used simulated exchange responses. Signed Testnet and production latency remain unverified.
+
+## Exchange account reconciliation in 0.15
+
+## Exchange account reconciliation
+
+Capture a signed Binance Spot balance baseline and compare later balances with what the journal predicts from verified fills. Reconciliation uses free plus locked balances and applies trade commissions in the asset in which they were charged. It reports exact differences in each asset's units without requiring current prices. [Binance Spot account and trade API](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/account-endpoints)
+
+```sh
+python quantedge.py --mode testnet account-baseline
+python quantedge.py --mode testnet account-audit
+python quantedge.py --mode testnet account-audit-status
+python quantedge.py --mode testnet account-audit-policy hold-buys
+```
+
+The baseline and audit commands use signed reads. The status command reads the local journal. The baseline is tied to the exchange account ID and includes holdings already present at capture. The runner reports `ledger_pending` for unfinished order or fill verification. If a submitted order is still outstanding, run the existing `reconcile` command, then rerun the audit. With a baseline set, the collector refreshes the comparison from its regular account snapshot and the dashboard displays the last comparison. A wallet fetch that overlaps a QuantEdge order cannot replace the audit result.
+
+The default policy is `report-only`. Set `hold-buys` to require a fresh match before every new buy. This blocks buys when balances differ, the ledger is pending, or the account snapshot cannot be verified. The existing sell and submission rules still apply. A fresh match clears the hold. The policy is saved separately in each exchange journal.
+
+A deposit, withdrawal, reward, trade placed outside QuantEdge or other account movement can change expected balances. Audit reports the net difference and does not classify the cause. After checking the exchange history, capture a new baseline with `account-baseline --replace --note "Reviewed account movement"`. Older baselines remain in the local journal. Rebaselining updates the reconciliation starting point and leaves portfolio accounting on its original cost basis. Matching balances show agreement at the time of a check. Offset movements between checks can leave the same totals.
+
+All 111 tests passed from the extracted release with pinned dependencies and local PostgreSQL 16.2. Regression tests covered base, quote and third-asset fees, balance changes, pending fills, account identity, concurrent dispatch, policy persistence and rebaselining. Exchange behavior was tested using a simulated account. Signed Binance Testnet and real-money execution remain unverified.
+
+## Paper strategy cash allocations in 0.14
+
+## Paper strategy cash allocations
+
+Allocate part of the simulated USDT wallet to a named strategy. The reserve applies across both markets and to any paper order tagged with that strategy, including submitted previews and automated orders. Profiles without an allocation and manual orders draw from the unallocated pool. Funding and releasing cash reassign existing USDT inside the paper wallet.
+
+```sh
+python quantedge.py strategy-fund breakout 20
+python quantedge.py strategy-config BTCUSDT breakout --budget 8 --enable
+python quantedge.py strategy-cash
+python quantedge.py strategy-cash-history --limit 20
+python quantedge.py strategy-release breakout 5
+```
+
+Use `strategy-release breakout all` to release the exact remaining USDT balance. An empty allocation remains dedicated and can be funded again. Releases affect cash only. Positions retain their existing strategy attribution, and subsequent sales credit the dedicated allocation. Orders previously attributed to the strategy retain their recorded fills and cost basis.
+
+Paper buys check their available cash at preview and submission, including the fee reserve. Managed buys size down when the available cash falls below the configured order budget. Venue minimums and the existing risk checks still apply. An immediate-or-cancel order posts only executed notional and fees. A fill, its allocated cash posting, and any simulated depth consumption commit together. Two sessions drawing from the same pool see the latest committed balance.
+
+The dashboard shows free USDT and bid-valued strategy equity where marks are fresh. The cash journal records funding, releases, and allocated trade cash flows. PostgreSQL exports the current allocations and the audit trail. The allocation applies to the paper wallet. Whole-wallet exposure and loss limits continue to evaluate aggregate balances.
+
+The extracted release passed all 104 tests with pinned dependencies and local PostgreSQL 16.2. Verification covered partial fills, fees, sale proceeds, concurrent buys, migration from a journal without allocations, and rollback of both the wallet update and allocation when a runner exits mid-fill. Signed Binance execution remains unverified.
+
+## Managed paper strategies in 0.13
+
+## Managed paper strategies
+
+Save a budget, fill model and enabled state for each BTCUSDT or ETHUSDT strategy. Profiles start disabled unless you pass `--enable`. Omitted settings keep their previous values. A strategy budget caps each order's notional, including exits. Strategies share the paper wallet's risk limits, with inventory tracked by strategy and asset. Cash can be dedicated using the allocation commands above.
+
+```sh
+python quantedge.py strategy-config BTCUSDT breakout --budget 8 --enable
+python quantedge.py strategy-config ETHUSDT reversion --budget 8 --liquidity depth --enable
+python quantedge.py strategy-list
+python quantedge.py strategy-run --cycles 120 --interval 5
+python quantedge.py strategy-history --limit 20
+```
+
+Start `python quantedge.py collect` in a separate terminal for profiles using depth. The runner polls from the terminal for the specified number of cycles. Each cycle requests closed candles once per enabled market and evaluates the latest one. A failed market request leaves that candle eligible for retry while it remains the latest closed candle. Intentional outcomes such as a risk rejection or insufficient order quantity are recorded once. Older missed candles are skipped. A profile can be disabled with `strategy-config SYMBOL STRATEGY --disable`. A disabled profile's open inventory can be reduced with a manual ticket using the same strategy tag.
+
+The runner commits a decision, any order receipt, wallet changes and consumed paper depth in a single SQLite transaction. A restart or a second runner cannot duplicate a committed signal for the same mode, symbol, strategy and candle. An interrupted transaction leaves the candle eligible for another evaluation. The runner honors legacy watch checkpoints. The `watch` command still accepts one strategy. It uses the saved settings when a profile exists and its own flags for an unconfigured strategy.
+
+The dashboard shows saved settings and recent decisions. PostgreSQL export includes `qe_strategy_profiles` and `qe_strategy_events`. Only paper mode supports automated execution. Testnet and live order submission use the existing manually confirmed workflow.
+
+The extracted release passed all 97 tests with the pinned dependencies and local PostgreSQL 16.2. Tests killed a runner after it changed the paper wallet and verified that the wallet, ticket and signal all rolled back. Competing runners were also verified to produce one committed ticket for one candle. An isolated paper smoke test read public BTCUSDT candles and recorded a HOLD decision.
+
+## Historical backtesting in 0.12
+
+## Historical backtesting
+
+The offline backtester runs the existing breakout and reversion signals on complete one-minute candles. Each strategy gets its own starting cash and can hold one long position. A signal uses the closing price of a completed candle. Its simulated fill uses the following candle's open, adjusted by adverse slippage and a USDT commission. Both strategies share the same evaluation window and assumptions.
+
+```sh
+python quantedge.py backtest BTCUSDT --fixture
+python quantedge.py backtest BTCUSDT --csv candles.csv --capital 100 --budget 10 --fee-bps 10 --slippage-bps 5 --curve
+```
+
+The CSV needs `open_time_ms,open,high,low,close` columns. Use UTC millisecond opening times and positive plain decimal prices. The importer rejects gaps, duplicates, unclosed candles and inconsistent high or low values. A run accepts up to 525,600 candles. It reserves at least 21 bars for signal history. Use `--start-ms` to start evaluation later at an exact candle opening timestamp. Earlier candles can warm the strategy while cash, positions and performance counters start at the evaluation boundary. A completed warm-up candle can supply the initial signal.
+
+For Binance data, download the BTCUSDT or ETHUSDT Spot 1m kline ZIP files and their published checksums. Pass the unchanged ZIP files in chronological order. The reader handles millisecond and microsecond timestamps and requires consecutive candles across files. [Binance Public Data](https://github.com/binance/binance-public-data)
+
+```sh
+python quantedge.py backtest BTCUSDT --binance-zip BTCUSDT-1m-2024-12-31.zip BTCUSDT-1m-2025-01-01.zip --start-ms 1735689600000
+```
+
+The JSON report includes the evaluation window, order fills, commissions, estimated slippage cost, realized and unrealized P&L, win rate and maximum drawdown measured at candle closes. Open positions are valued at the last close. The buy-and-hold benchmark invests the full starting balance on the first evaluation bar with the same entry costs. The strategy budget limits each entry's notional before fees. Add `--curve` to include each closing equity observation.
+
+Execution assumes the simulated order fills at the modeled price. This model omits order book liquidity, partial fills, market impact, exchange filters, asset increments and the live risk controls. The command reads local input independently of account credentials and trading journals. Signed exchange execution remains unverified.
+
+### Verification
+
+The extracted release passed all 89 tests with the pinned dependencies and PostgreSQL 16.2. The BTCUSDT example was also run on both public ZIPs after verifying their checksums. It evaluated 1,440 January 1 candles after loading 1,440 December 31 candles as prior history.
+
+## Risk engine in 0.11
+
+## Daily loss and drawdown controls
+
+The risk engine measures whole-wallet equity in USDT. It values BTC and ETH at fresh bids and includes both free and locked exchange balances. Each mode stores its own thresholds, last equity sample, daily reference and high-water mark. Paper execution also records equity immediately after settlement, including estimated fees and spread.
+
+The following examples configure paper-mode limits. Choose values for your own test journal.
+
+```sh
+python quantedge.py --mode paper risk-config --daily-loss 2 --drawdown-pct 5
+python quantedge.py --mode paper collect
+python quantedge.py --mode paper risk-status
+```
+
+| Control | Trigger | How it clears |
+| --- | --- | --- |
+| UTC daily loss | Equity falls by the configured USDT amount from the first valid sample of the UTC day | At the next UTC day |
+| Peak drawdown | Equity falls by the configured percentage from the highest sampled equity | After an explicit `risk-reset-drawdown` |
+
+Where both limits are configured, either one can stop buys. A price recovery or restart leaves a triggered hold in place until its reset condition is met. A sell can still proceed if it passes existing checks including order limits, inventory ownership, the manual pause and exchange reconciliation. Missing or stale prices for held assets block buys until the wallet can be valued. Run the collector for regular observations. If the process is offline at midnight, the daily reference starts with the first valid sample after it returns.
+
+`risk-status` and the dashboard show the latest valid observations and active holds. The existing `risk` command shows exposure caps. Use `risk-reset-drawdown` in the intended mode to clear the peak and drawdown hold, with the next valid sample setting the new peak. The UTC daily reference and hold keep their own schedule. `risk-clear --loss-controls` removes both loss controls and their state. Both controls are opt-in. Extending an existing configuration leaves prior holdings and orders in their journal.
+
+Equity is sampled and includes all account movements. Withdrawals and external trades can affect triggers, and deposits can affect peak and daily references. Intraday gaps, existing exposure, fees, price changes and fills after submission can take losses past a threshold. These controls stop new buys and do not send liquidation orders. Account flows and fee-token valuation remain separate work.
+
+Release verification ran all 83 tests from the extracted source with the pinned dependencies and local PostgreSQL 16.2. Tests cover UTC rollover, restart persistence, post-fill fees, missing prices, exchange-account identity, locked balances, a concurrent snapshot and export. Signed exchange execution remains unverified.
+
+## Order recovery in 0.10
+
+## Recovering an interrupted order
+
+When the exchange accepts an order and the terminal loses its response, QuantEdge retains the original ticket and blocks further submissions in that mode. The collector now checks outstanding tickets at startup and on each portfolio refresh. A one-shot command performs the same read-only exchange check and lists outstanding tickets, last lookup details and retry times (Unix seconds UTC).
+
+```sh
+python quantedge.py --mode testnet reconcile
+python quantedge.py --mode testnet portfolio
+```
+
+The first command checks exchange order status. The second verifies fill history and prints a portfolio snapshot. To keep both up to date, run `python quantedge.py --mode testnet collect` in its own terminal. Use the same journal directory and account as the original submission. The dashboard displays holds across the entire journal.
+
+The durable SENDING transaction authorizes one outbound placement. A pause affects subsequent dispatch decisions. An already authorized request may reach the exchange after a pause. A crash immediately before network transmission can also leave a SENDING ticket. An absent lookup can keep the hold in place indefinitely. Review the exchange order history for that account and ticket before making any decision. Recovery never submits a replacement.
+
+Receipts must match the account-bound ticket, exchange order identity, quantity, price, side and order instructions. A FILLED receipt must cover the full order. Later receipts cannot reduce confirmed execution totals. Ambiguous exchange errors retain the trading hold. Automatic lookup failures back off across restarts, respecting numeric Retry-After delays on rate-limited recovery queries. On first open, existing exchange journals are reviewed for inconsistent receipts and ambiguous legacy -2010 rejections. Affected tickets can reappear as UNKNOWN.
+
+Exchange fills are fetched in ascending trade-ID pages and committed per order after identity, quantity and available quote-total checks. A failed page leaves that order's previous ledger intact. Routine portfolio refreshes skip previously verified terminal receipts. The portfolio command explicitly rechecks history. Wallet equity and recorded trading results have separate inputs. An unresolved order suppresses the tracked P&L in a new exchange snapshot. The account may still have external trades and transfers outside the journal.
+
+### Reproduce the recovery test
+
+Run from the extracted QuantEdge directory.
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest test_execution_recovery -v
+python -m unittest discover -v
+```
+
+The crash test uses a loopback exchange simulator and temporary journals. It kills the submitting CLI after the server accepts a request, starts a second CLI to recover the ticket, and verifies a single order, fill and commission through repeated recovery. Other cases cover incorrect receipts, stale responses, a 1,024-fill order, rollback, legacy journals and throttled lookups.
+
+Release verification used Python 3.12, websockets 15.0.1, psycopg 3.3.9 and a local PostgreSQL 16.2 server. All 76 tests passed with PostgreSQL enabled. The Compose configuration targets PostgreSQL 17, which still requires separate validation. Public Testnet time checks exceeded the latency guard in this environment. Signed Testnet acceptance and production execution remain unverified.
+
+## Earlier releases
+
+## Strategy attribution and exposure limits
+Each new ticket records a strategy tag. Direct previews default to manual; paper watch runs automatically use their strategy name (breakout or reversion). Untagged legacy orders are reported under manual. Recorded fills produce per-strategy quantities, average acquisition cost, fees and tracked P&L using the existing accounting engine. Strategy accounting excludes external trades, transfers and unknown opening cost basis.
+
+```powershell
+python quantedge.py strategies
+python quantedge.py risk
+python quantedge.py risk-config --total-cap 50 --asset-cap 30 --strategy-cap 20
+python quantedge.py preview BTCUSDT BUY 0.0001 90000 --strategy breakout
+```
+
+The preview example demonstrates command syntax; use a current price and a quantity satisfying the venue filters. Named strategy tags must begin with a lowercase letter and contain at most 32 lowercase letters, digits, underscores or hyphens. Preview records the tag. Submission evaluates the configured limits against the latest state. A preview can therefore succeed before a later submission is rejected.
+
+Exposure caps are opt-in and persist per mode. Existing order and daily submitted-notional limits remain active. Total cap bounds projected non-USDT wallet exposure. Asset cap bounds projected exposure for the traded base asset. Strategy cap bounds projected market value of inventory attributed to that strategy's recorded fills. These use fresh ask marks with the proposed buy valued at the greater of its limit price and current ask. Testnet/live wallet exposure includes free plus locked balances and checks account identity. Fresh valuation is required for every held asset relevant to a configured limit. Unsupported assets block evaluation when needed for that limit. Evaluation taking more than two seconds is rejected.
+
+Buys are checked inside the same SQLite submission transaction that reserves/submits the order, so concurrent processes share the configured allowance. The persistent unresolved-order hold prevents new orders after an uncertain exchange result. Sells may reduce exposure when caps are already exceeded. A named strategy can sell only its recorded inventory, and manual sales cannot consume inventory attributed to another named strategy. Missing exchange fill records must be reconciled before strategy limits or inventory ownership can be relied on. Run portfolio to refresh exchange fills. The paper watch runner now reads its strategy's inventory rather than the whole wallet.
+
+```powershell
+python quantedge.py --mode paper watch BTCUSDT breakout --budget 8 --cycles 30 --liquidity depth
+python quantedge.py --mode paper strategies
+python quantedge.py --mode paper risk-clear
+```
+
+risk-clear explicitly removes these optional exposure caps for the selected mode. Changing or clearing them affects subsequent submission checks. Strategy tags and cap configuration are included in PostgreSQL export. The dashboard shows strategy tags, recorded positions, realized P&L and current cap settings.
+
+Version 0.9 verification completed 64 tests successfully with one PostgreSQL integration check skipped. New checks cover strategy inventory isolation, legacy attribution, persisted cap changes, competing submissions, valuation gaps, invalid configuration and exposure-reducing sales. PostgreSQL, exchange execution and visual layout remain unverified. The tests use the runtime's preinstalled websockets 16.0; pinned dependencies remain unverified.
+
+Daily loss limits, drawdown circuit breakers, strategy-specific cash accounts, authenticated controls and automatic reconciliation of external account activity remain future work. Strategy caps cover recorded inventory and do not allocate separate cash balances or impose a maximum loss.
+
+## Portable test and dashboard startup fixes
+The test fixtures now use the system temporary directory. Version 0.8 depended on a sibling work directory that was absent from the distributed ZIP. This release fixes that packaging defect and includes actual local HTTP and WebSocket transport checks.
+
+The dashboard accepts --port to avoid collisions with other applications. Its default remains 8765. Use `python quantedge.py dashboard --port 0` to select an available local port, then open the URL printed in the terminal. Host-header validation follows the actual bound port, and the server continues to bind only to 127.0.0.1.
+
+The local WebSocket integration check sends synthetic Binance-shaped frames through a real socket and the actual asyncio receive loop, checks snapshot/diff handoff, and verifies persisted synchronized books. Its REST snapshot is supplied by a fixture. The HTTP check starts the normal dashboard CLI twice, validates page content and security headers, and checks rejection of an unexpected Host header.
+
+Verification on Linux with Python 3.12 and the runtime's preinstalled websockets 16.0 completed 56 checks successfully, with the PostgreSQL integration check skipped. The extracted release passed the same suite from a clean directory. Installing the pinned requirements timed out at files.pythonhosted.org, so the pinned websockets 15.0.1 and psycopg 3.3.9 environment remains unverified. PostgreSQL is unavailable here. The cloud browser could not connect to the local dashboard, so visual verification remains outstanding. The public Binance Testnet verification command returned HTTP 451. Exchange depth streaming and signed exchange execution remain unverified.
+
+## Liquidity estimates and depth-based paper orders
+With the collector running in another terminal, estimate how a quantity would fill within your chosen limit using the recorded top 20 levels. Enter quantities and prices as positive plain decimals including the leading zero. The limit is USDT per base asset.
+
+```powershell
+$quantity = Read-Host 'Base asset quantity'
+$price = Read-Host 'Maximum BUY price in USDT'
+python quantedge.py estimate BTCUSDT BUY $quantity $price
+python quantedge.py preview BTCUSDT BUY $quantity $price --liquidity depth
+$ticket = Read-Host 'Reviewed paper ticket ID'
+python quantedge.py submit $ticket
+python quantedge.py status $ticket
+```
+
+The estimate command reads local depth and performs no exchange request. It reports fillable and unfilled quantity, weighted-average execution price, hypothetical commissions and slippage in basis points relative to the best recorded price on that side. This estimate does not validate venue filters, available wallet funds or local order caps. The normal preview and submit paths perform those checks.
+
+Choose --liquidity depth when previewing a paper order to persist that simulation model with the ticket. Submission rechecks depth freshness and simulates an immediate-or-cancel order across eligible price levels. It uses the current book at submission, which can differ from the preview. Depth older than two seconds or a disconnected feed prevents the simulation. Cash, inventory, the order receipt and consumed simulated liquidity are committed atomically. Two paper orders using the same published symbol/update ID share its remaining simulated liquidity, including after restart. A new published update ID supplies new observed market liquidity. This model does not simulate how your orders would change future real market events or compete with other traders.
+
+The default top-of-book model and legacy tickets remain supported. To evaluate an existing paper strategy with depth fills use:
+
+```powershell
+python quantedge.py watch BTCUSDT breakout --cycles 30 --budget 8 --liquidity depth
+```
+
+Per-level paper fills are imported into the portfolio ledger with stable synthetic IDs. Existing aggregate legacy fills remain aggregate records. Commission remains the existing paper assumption of 0.10% in USDT. The dashboard shows average execution price, simulated slippage and fill source for new paper receipts. PostgreSQL exports also retain the chosen ticket simulation model.
+
+Depth estimates are hypothetical and limited to published top-20 coverage. A residual quantity can remain even when the real exchange has liquidity at deeper levels. The depth simulation option is available only for paper execution. Testnet and live orders continue through the existing exchange submission path. Real transport, PostgreSQL integration, signed Testnet checks and visual browser verification remain outstanding in this environment.
 
 ## Synchronized depth collection
 The collector subscribes to BTCUSDT and ETHUSDT diff-depth streams at 100ms alongside best bid/ask streams. After receiving the first depth update for a symbol, it buffers events while a dedicated thread fetches a 5000-level REST snapshot. Buffered events already covered by the snapshot are discarded. Remaining updates must bridge the next required update ID, and any sequence gap rebuilds the connection and its books. Duplicate/overlapping ranges are handled, quantities replace existing quantities, and a zero quantity removes a level.
@@ -13,7 +241,7 @@ python quantedge.py depth
 python quantedge.py dashboard
 ```
 
-Run the collector in its own terminal. Use --mode testnet consistently for Testnet. Existing databases gain the additional tables automatically, and subsequent PostgreSQL exports create the new depth tables. Order execution continues to use its existing fresh REST quote and order-risk checks. Depth-based sizing, slippage estimates and strategy execution remain future work.
+Run the collector in its own terminal. Use --mode testnet consistently for Testnet. Existing databases gain the additional tables automatically, and subsequent PostgreSQL exports create the new depth tables. Order submissions continue to obtain fresh REST quote and order-risk checks. Paper tickets can additionally choose the depth simulation described above. Automatic liquidity-based position sizing remains future work.
 
 The 0.7 suite has 45 passing checks and one optional PostgreSQL integration check skipped in the development environment. Mocked snapshot handoff, overlapping sequence ranges, deletion, gap recovery, malformed/crossed books and collector routing are covered. Package installation still fails in this environment, Docker's database engine is unavailable, and Binance's public check fails DNS resolution. Live depth synchronization, PostgreSQL export and signed Testnet execution remain unverified. Browser layout verification is also outstanding.
 
@@ -38,7 +266,7 @@ In a second terminal, activate the same environment and run `python quantedge.py
 
 Connections use exponential reconnect delay capped at 30 seconds plus jitter. Missing symbol updates for ten seconds cause reconnection. Server shutdown events and scheduled 23-hour rotations also reconnect. Server pings are handled by the WebSocket client library. Each new connection clears cached quotes until new events arrive. Out-of-order or duplicate update IDs are ignored within a connection. Last prices remain visible with a stale label, and dashboard valuations are hidden when quotes or the snapshot are stale.
 
-Paper fills, including existing 0.4.1 fills, are imported from the durable order history. Testnet/live fills are retrieved by exchange order ID from signed myTrades history, checked against executed quantity, and deduplicated by symbol and exchange trade ID. The collector binds to the journal's account UID. UNKNOWN/SENDING orders must first be reconciled with the status command. A mismatch stops that portfolio update and logs portfolio_error. Existing order submission paths still obtain a fresh REST quote independently.
+Paper fills, including existing 0.4.1 fills, are imported from the durable order history. Testnet/live fills are retrieved by exchange order ID from signed myTrades history, checked against executed quantity, and deduplicated by symbol and exchange trade ID. The collector binds to the journal's account UID. The collector now reconciles UNKNOWN/SENDING tickets automatically. The reconcile command runs the same check on demand. A mismatch stops that portfolio update and logs portfolio_error. Existing order submission paths still obtain a fresh REST quote independently.
 
 Accounting uses Decimal arithmetic and weighted-average acquisition cost. Quote-asset commissions adjust cost/proceeds. Base-asset commissions adjust inventory. Third-asset commissions leave P&L unavailable until historical fee conversion is implemented. Wallet equity uses fresh midpoint marks and includes free plus locked exchange balances. Unsupported nonzero assets make equity unavailable. Live tracked P&L covers QuantEdge-recorded fills. Opening inventory, external trades and transfers are outside this cost basis, and sales exceeding known inventory make P&L unavailable. This release provides per-asset position quantities and cost, realized/unrealized tracked P&L, fee totals, balances and snapshots. It does not establish strategy profitability.
 
@@ -95,7 +323,7 @@ python quantedge.py signal BTCUSDT breakout
 python quantedge.py watch BTCUSDT breakout --cycles 30 --budget 8
 python quantedge.py orders
 ```
-watch evaluates on the latest completed one-minute candle and sleeps 60 seconds between cycles. Its checkpoint suppresses duplicate evaluation of the same strategy, pair and candle. A crash or an unavailable quote can skip a signal. Use one strategy per symbol for paper attribution because both strategies share its position. An entry targets the budget; sells are capped at the same approximate notional and available units. An order below the venue minimum is skipped with the rejection reason.
+watch evaluates on the latest completed one-minute candle and sleeps 60 seconds between cycles. Current versions use the durable evaluation journal described above. Each strategy tracks its own recorded inventory while sharing wallet cash and configured exposure limits. An entry targets the budget; sells are capped at the same approximate notional and the strategy's available units. An order below the venue minimum is skipped with the rejection reason.
 
 Breakout compares the close with the previous 20 closes' range. Reversion buys below 99% of the preceding 20-close mean and signals sell at or above that mean. Offline replay fills the previous bar's signal at the next open and charges 0.10% per side. Paper IOC uses available top-of-book size and a 0.10% quote-currency fee. Actual liquidity and account fees can differ. Neither replay nor these example signals establish profitability.
 

@@ -4,6 +4,8 @@ from statistics import mean
 
 from engine import FEE, Fault, dec
 
+STRATEGIES = ("breakout", "reversion")
+
 
 def decision(closes, strategy):
     if len(closes) < 21:
@@ -33,6 +35,8 @@ def candles(venue, symbol):
     closed = [(int(b[0]), D(b[1]), D(b[4])) for b in bars if int(b[6]) < cutoff]
     if len(closed) < 21 or cutoff - closed[-1][0] > 125000:
         raise Fault("Insufficient recent closed candles.")
+    if any(not closing.is_finite() or closing <= 0 for _, _, closing in closed):
+        raise Fault("Invalid closed-candle price.")
     if any(b[0] - a[0] != 60000 for a,b in zip(closed, closed[1:])):
         raise Fault("Gap in one-minute candle history.")
     return closed

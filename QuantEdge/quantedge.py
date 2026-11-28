@@ -6,28 +6,56 @@ import os
 import sqlite3
 import sys
 import time
-from decimal import Decimal as D
 from dashboard import serve
 
 from engine import Desk, Fault, Journal, SYMBOLS, amount, dec
 from exchange import Binance
-from signals import candles, decision, fixture, replay
+from signals import STRATEGIES, candles, decision, fixture, replay
 from verification import verify
 from foundation import sync_fills, snapshot, export_postgres, health_view, market_view
 from depth import depth_view
-
-STRATEGIES = ("breakout", "reversion")
+from liquidity import estimate
+from risk import configure, strategy_report
+import loss_limits
+import strategy_runner
+import strategy_cash
+import account_audit
 
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=("paper", "testnet", "live"), default="paper")
     cmd = p.add_subparsers(dest="action", required=True)
+    cmd.add_parser("strategies",help="show recorded-fill positions and P&L per strategy")
+    baseline = cmd.add_parser("account-baseline", help="capture signed exchange balances for reconciliation")
+    baseline.add_argument("--replace", action="store_true", help="create a new baseline after investigating drift")
+    baseline.add_argument("--note", help="reason for capturing a new baseline")
+    cmd.add_parser("account-audit", help="reconcile signed exchange balances against recorded fills")
+    cmd.add_parser("account-audit-status", help="show the saved account reconciliation result")
+    audit_policy = cmd.add_parser("account-audit-policy", help="set the exchange audit policy")
+    audit_policy.add_argument("policy", choices=("report-only","hold-buys"))
+    cmd.add_parser("reconcile", help="query outstanding tickets and show remaining recovery holds")
+    cmd.add_parser("risk",help="show configured exposure caps")
+    cmd.add_parser("risk-status", help="show loss limits, last equity observation and buy holds")
+    caps_cmd=cmd.add_parser("risk-config",help="persist wallet risk limits for this mode")
+    caps_cmd.add_argument("--total-cap")
+    caps_cmd.add_argument("--asset-cap")
+    caps_cmd.add_argument("--strategy-cap")
+    caps_cmd.add_argument("--daily-loss", help="sampled drawdown from the first UTC daily equity value, in USDT")
+    caps_cmd.add_argument("--drawdown-pct", help="sampled drawdown from peak equity, in percent")
+    clear_cmd = cmd.add_parser("risk-clear",help="remove optional exposure caps for this mode")
+    clear_cmd.add_argument("--loss-controls", action="store_true", help="clear loss controls and their history")
+    cmd.add_parser("risk-reset-drawdown", help="clear the drawdown hold and start a new equity peak")
     collect_cmd = cmd.add_parser("collect", help="collect WebSocket quotes and portfolio snapshots")
     collect_cmd.add_argument("--stale-seconds", type=int, default=10)
     cmd.add_parser("portfolio", help="reconcile recorded fills and snapshot portfolio using fresh collected quotes")
     cmd.add_parser("health", help="show collector, persistence and market freshness status")
     cmd.add_parser("depth", help="show synchronized top-20 depth for collected markets")
+    estimate_cmd = cmd.add_parser("estimate",help="estimate hypothetical fills from fresh recorded depth")
+    estimate_cmd.add_argument("symbol",choices=SYMBOLS)
+    estimate_cmd.add_argument("side",choices=("BUY","SELL"))
+    estimate_cmd.add_argument("quantity")
+    estimate_cmd.add_argument("price",help="maximum buy or minimum sell price in USDT")
     cmd.add_parser("export-postgres", help="export durable events and journal data to QE_POSTGRES_DSN")
     v = cmd.add_parser("verify-testnet", help="check public access, signed validation or a virtual order")
     group = v.add_mutually_exclusive_group()
@@ -38,20 +66,59 @@ def parser():
     v.add_argument("--budget", default="8", help="maximum test USDT before fees for the example ticket")
     cmd.add_parser("balance", help="show available BTC, ETH and USDT")
     cmd.add_parser("orders", help="show the latest 100 local tickets")
-    cmd.add_parser("dashboard", help="open a local read-only order monitor on port 8765")
+    dashboard_cmd = cmd.add_parser("dashboard", help="open a local read-only order monitor")
+    dashboard_cmd.add_argument("--port",type=int,default=8765,help="local TCP port; 0 selects an available port")
     for action in ("quote","preview","signal","watch"):
         c = cmd.add_parser(action)
         c.add_argument("symbol", choices=SYMBOLS)
         if action == "preview":
+            c.add_argument("--strategy",default="manual",help="strategy attribution tag")
+            c.add_argument("--liquidity",choices=("top","depth"),default="top",help="paper fill model")
             c.add_argument("side", choices=("BUY", "SELL"))
             c.add_argument("quantity", help="base asset units")
             c.add_argument("price", help="limit price in USDT per base unit")
         if action in ("signal","watch"):
             c.add_argument("strategy", choices=STRATEGIES)
         if action == "watch":
+            c.add_argument("--liquidity",choices=("top","depth"),default="top",help="paper fill model")
             c.add_argument("--cycles", type=int, default=1, help="one evaluation per minute")
             c.add_argument("--budget", default="8", help="USDT per paper entry")
-    c = cmd.add_parser("replay", help="run both strategies on the bundled offline fixture")
+    profile = cmd.add_parser("strategy-config", help="configure a paper strategy for a symbol")
+    profile.add_argument("symbol", choices=SYMBOLS)
+    profile.add_argument("strategy", choices=STRATEGIES)
+    profile.add_argument("--budget", help="maximum USDT notional per strategy order")
+    profile.add_argument("--liquidity", choices=("top", "depth"))
+    enabled = profile.add_mutually_exclusive_group()
+    enabled.add_argument("--enable", dest="enabled", action="store_const", const=1)
+    enabled.add_argument("--disable", dest="enabled", action="store_const", const=0)
+    cmd.add_parser("strategy-cash", help="show dedicated and unallocated paper USDT")
+    for action, help_text in (("strategy-fund", "allocate paper USDT to a named strategy"),
+                              ("strategy-release", "return strategy cash to the unallocated pool")):
+        transfer = cmd.add_parser(action, help=help_text)
+        transfer.add_argument("strategy")
+        transfer.add_argument("amount", help="USDT amount" if action == "strategy-fund" else "USDT amount or all")
+    cash_history = cmd.add_parser("strategy-cash-history", help="show paper allocation and settlement history")
+    cash_history.add_argument("--limit", type=int, default=20)
+    cmd.add_parser("strategy-list", help="show saved strategy settings")
+    history = cmd.add_parser("strategy-history", help="show completed signal evaluations")
+    history.add_argument("--limit", type=int, default=20)
+    managed = cmd.add_parser("strategy-run", help="evaluate all enabled paper strategies")
+    managed.add_argument("--cycles", type=int, default=1)
+    managed.add_argument("--interval", type=int, default=5, help="seconds between polling cycles")
+    cmd.add_parser("replay", help="run both strategies on the bundled offline fixture")
+    backtest = cmd.add_parser("backtest", help="simulate historical candles offline")
+    backtest.add_argument("symbol", choices=SYMBOLS)
+    source = backtest.add_mutually_exclusive_group(required=True)
+    source.add_argument("--csv", help="local CSV with complete one-minute OHLC candles")
+    source.add_argument("--binance-zip", nargs="+", help="local Binance Spot 1m archives in date order")
+    source.add_argument("--fixture", action="store_true", help="use the bundled synthetic candles")
+    backtest.add_argument("--strategy", choices=(*STRATEGIES, "both"), default="both")
+    backtest.add_argument("--capital", default="100", help="starting USDT cash")
+    backtest.add_argument("--budget", default="10", help="maximum USDT notional per entry")
+    backtest.add_argument("--fee-bps", default="10", help="commission in basis points per fill")
+    backtest.add_argument("--slippage-bps", default="5", help="adverse price change in basis points per fill")
+    backtest.add_argument("--start-ms", type=int, help="evaluation start candle open in UTC milliseconds")
+    backtest.add_argument("--curve", action="store_true", help="include closing equity for each evaluation candle")
     c = cmd.add_parser("submit")
     c.add_argument("id")
     c.add_argument("--confirm-live", metavar="ORDER_ID", help="repeat this exact ticket ID to arm a live order")
@@ -66,55 +133,66 @@ def show(obj):
     print(json.dumps(obj, indent=2), flush=True)
 
 
-def watch(args, desk):
-    if desk.j.mode != "paper":
-        raise Fault("Automatic strategy execution is available in paper mode. Use preview for exchange orders.")
+def run_strategies(args, desk, report):
+    strategy_runner.paper_only(desk.j)
     if not 1 <= args.cycles <= 1440:
         raise Fault("Choose 1 to 1440 cycles.")
-    budget = amount(args.budget)
+    interval = getattr(args, "interval", 60)
+    if not 2 <= interval <= 60:
+        raise Fault("Choose a strategy polling interval from 2 to 60 seconds.")
+    requested = None
+    if args.action == "watch":
+        requested = {"symbol": args.symbol, "strategy": args.strategy,
+                     "budget": dec(amount(args.budget)), "liquidity": args.liquidity}
     for n in range(args.cycles):
-        bars = candles(desk.venue, args.symbol)
-        side = decision([b[2] for b in bars], args.strategy)
-        stamp = str(bars[-1][0])
-        key = f"evaluated:{args.symbol}:{args.strategy}"
-        with desk.j.lock():
-            already = desk.j.config(key) == stamp
-            if not already:
-                desk.j.set(key, stamp)
-        event = {"bar_open_utc_ms": stamp, "signal": side}
-        if not already and side != "HOLD":
-            info, book = desk.venue.market(args.symbol)
-            filters = {f["filterType"]: f for f in info["filters"]}
-            step = D(filters["LOT_SIZE"]["stepSize"])
-            price = D(book["askPrice" if side == "BUY" else "bidPrice"])
-            position = D(desk.j.wallet()[SYMBOLS[args.symbol]])
-            units = budget / price
-            if side == "SELL":
-                units = min(position, units)
-            if side == "BUY" and position >= step:
-                units = D(0)
-            qty = (units // step) * step
-            if qty:
-                try:
-                    ticket = desk.preview(args.symbol, side, dec(qty), dec(price))
-                    event["order"] = desk.submit(ticket["id"])
-                except Fault as exc:
-                    event["reason"] = str(exc)
-        event["already_evaluated"] = already
-        show(event)
+        strategy_runner.poll(desk, report, requested)
         if n + 1 < args.cycles:
-            time.sleep(60)
+            time.sleep(interval)
 
 
 def run(args):
     if args.action == "verify-testnet" and args.mode != "testnet":
         raise Fault("Use --mode testnet verify-testnet.")
+    if args.action == "backtest":
+        from backtest import run as run_backtest
+        return run_backtest(args)
     if args.action == "replay":
         return [replay(fixture(), strategy) for strategy in STRATEGIES]
     journal = Journal(args.mode, os.getenv("QE_STATE_DIR"))
     venue = Binance(args.mode)
     desk = Desk(journal, venue)
     try:
+        if args.action == "strategies":
+            return strategy_report(journal)
+        if args.action == "account-baseline":
+            return account_audit.capture(journal, venue, args.replace, args.note)
+        if args.action == "account-audit":
+            return account_audit.observe(journal, venue)
+        if args.action == "account-audit-status":
+            return account_audit.status(journal)
+        if args.action == "account-audit-policy":
+            return account_audit.set_policy(journal, args.policy)
+        if args.action == "reconcile":
+            from reconciliation import reconcile
+            return reconcile(journal, venue)
+        if args.action == "risk":
+            return json.loads(journal.config("risk_caps","{}"))
+        if args.action == "risk-status":
+            return loss_limits.status(journal)
+        if args.action == "risk-config":
+            return configure(journal,args.total_cap,args.asset_cap,args.strategy_cap,
+                             daily_loss=args.daily_loss,drawdown_pct=args.drawdown_pct)
+        if args.action == "risk-reset-drawdown":
+            loss_limits.reset_drawdown(journal)
+            return loss_limits.status(journal)
+        if args.action == "risk-clear":
+            if args.loss_controls:
+                loss_limits.clear(journal)
+                return loss_limits.status(journal)
+            journal.db.execute("DELETE FROM config WHERE k='risk_caps'")
+            return {"exposure_caps":"cleared"}
+        if args.action == "estimate":
+            return estimate(journal,args.symbol,args.side,args.quantity,args.price)
         if args.action == "depth":
             return depth_view(journal)
         if args.action == "health":
@@ -134,14 +212,16 @@ def run(args):
         if args.action == "verify-testnet":
             return verify(desk, args, show)
         if args.action == "dashboard":
-            return serve(journal)
+            if not 0 <= args.port <= 65535:
+                raise Fault("Choose a dashboard port from 0 to 65535.")
+            return serve(journal,args.port)
         if args.action == "balance":
             _, wallet = desk.account()
             return {asset: wallet.get(asset, "0") for asset in ("USDT","BTC","ETH")}
         if args.action == "quote":
             return venue.quote(args.symbol)
         if args.action == "preview":
-            return desk.preview(args.symbol, args.side, args.quantity, args.price)
+            return desk.preview(args.symbol, args.side, args.quantity, args.price,args.liquidity,args.strategy)
         if args.action == "submit":
             return desk.submit(args.id, args.confirm_live == args.id)
         if args.action == "status":
@@ -156,8 +236,22 @@ def run(args):
             bars = candles(venue, args.symbol)
             return {"symbol": args.symbol, "strategy": args.strategy, "bar_open_ms": bars[-1][0],
                     "close": dec(bars[-1][2]), "signal": decision([b[2] for b in bars], args.strategy)}
-        if args.action == "watch":
-            watch(args, desk)
+        if args.action == "strategy-config":
+            return strategy_runner.configure(journal, args.symbol, args.strategy,
+                                             args.budget, args.liquidity, args.enabled)
+        if args.action == "strategy-cash":
+            return strategy_cash.report(journal)
+        if args.action in ("strategy-fund", "strategy-release"):
+            kind = "FUND" if args.action == "strategy-fund" else "RELEASE"
+            return strategy_cash.transfer(journal, args.strategy, kind, args.amount)
+        if args.action == "strategy-cash-history":
+            return strategy_cash.history(journal, args.limit)
+        if args.action == "strategy-list":
+            return strategy_runner.profiles(journal)
+        if args.action == "strategy-history":
+            return strategy_runner.events(journal, args.limit)
+        if args.action in ("watch", "strategy-run"):
+            run_strategies(args, desk, show)
     finally:
         journal.db.close()
 
