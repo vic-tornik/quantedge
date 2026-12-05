@@ -66,12 +66,16 @@ def validate_receipt(t, result):
     return executed, quote
 
 
+def journal_path(mode, home=None):
+    return Path(home or Path.home() / ".quantedge") / (mode + ".sqlite")
+
+
 class Journal:
     def __init__(self, mode, home=None):
-        path = Path(home or Path.home() / ".quantedge")
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = journal_path(mode,home)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.mode = mode
-        self.db = sqlite3.connect(path / (mode + ".sqlite"), isolation_level=None, timeout=15)
+        self.db = sqlite3.connect(path, isolation_level=None, timeout=15)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;

@@ -56,6 +56,17 @@ def parser():
     estimate_cmd.add_argument("side",choices=("BUY","SELL"))
     estimate_cmd.add_argument("quantity")
     estimate_cmd.add_argument("price",help="maximum buy or minimum sell price in USDT")
+    backup = cmd.add_parser("journal-backup", help="write a consistent SQLite backup")
+    backup.add_argument("destination")
+    verify_backup = cmd.add_parser("journal-verify-backup", help="check the backup mode and SQLite integrity")
+    verify_backup.add_argument("backup")
+    restore = cmd.add_parser("journal-restore", help="restore a backup to a new paused state directory")
+    restore.add_argument("backup")
+    restore.add_argument("destination")
+    prune = cmd.add_parser("prune-market", help="verify a batch of unchanged market rows against PostgreSQL")
+    prune.add_argument("--keep-days", type=int, default=7)
+    prune.add_argument("--batch", type=int, default=1000)
+    prune.add_argument("--apply", action="store_true", help="remove the verified batch from the local journal")
     cmd.add_parser("export-postgres", help="export durable events and journal data to QE_POSTGRES_DSN")
     v = cmd.add_parser("verify-testnet", help="check public access, signed validation or a virtual order")
     group = v.add_mutually_exclusive_group()
@@ -158,6 +169,14 @@ def run(args):
         return run_backtest(args)
     if args.action == "replay":
         return [replay(fixture(), strategy) for strategy in STRATEGIES]
+    if args.action.startswith("journal-"):
+        import journal_maintenance as maintenance
+        if args.action == "journal-backup":
+            return maintenance.backup(args.mode, os.getenv("QE_STATE_DIR"), args.destination)
+        if args.action == "journal-verify-backup":
+            return maintenance.verify_backup(args.mode, args.backup)
+        if args.action == "journal-restore":
+            return maintenance.restore(args.mode, args.backup, args.destination)
     journal = Journal(args.mode, os.getenv("QE_STATE_DIR"))
     venue = Binance(args.mode)
     desk = Desk(journal, venue)
@@ -205,6 +224,9 @@ def run(args):
         if args.action == "portfolio":
             sync_fills(journal,venue)
             return snapshot(journal,venue)
+        if args.action == "prune-market":
+            from journal_maintenance import prune_market
+            return prune_market(journal, os.getenv("QE_POSTGRES_DSN"),args.keep_days,args.batch,args.apply)
         if args.action == "export-postgres":
             if not os.getenv("QE_POSTGRES_DSN"):
                 raise Fault("Set QE_POSTGRES_DSN to your PostgreSQL connection string.")

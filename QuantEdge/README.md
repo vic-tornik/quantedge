@@ -1,4 +1,32 @@
-# QuantEdge Spot 0.16
+# QuantEdge Spot 0.17
+
+## Journal backup, restore and market retention
+
+Each journal is a separate SQLite database. Create a backup of an existing journal and verify it before opening a restored copy. These commands use the same mode as the original journal.
+
+```sh
+python quantedge.py --mode paper journal-backup ./paper-backup.sqlite
+python quantedge.py --mode paper journal-verify-backup ./paper-backup.sqlite
+python quantedge.py --mode paper journal-restore ./paper-backup.sqlite ./paper-recovered
+QE_STATE_DIR=./paper-recovered python quantedge.py --mode paper orders
+```
+
+Backup takes a consistent snapshot through SQLite, including committed changes still in the write-ahead log. It checks database integrity and publishes a single file to a new path. Restore requires a new directory and starts with submissions paused. It preserves order and account history, clears cached market data and invalidates unused previews. The recovered copy receives a new PostgreSQL export scope so new events cannot collide with IDs from the original journal. The backup contains local trading and balance records. Its file is private on filesystems that honor POSIX permissions.
+
+A backup represents a point in time. Before resuming a restored exchange journal, compare it with exchange history for orders and funds changed after the backup. An older backup may omit orders and daily usage created after the snapshot. Use the restored state directory only after reviewing it. The backup excludes environment variables, the PostgreSQL archive and other databases in the state directory. File publication requires a destination filesystem that supports hard links, such as ext4 or NTFS.
+
+When PostgreSQL export is configured, inspect a batch before applying retention.
+
+```sh
+python quantedge.py --mode paper prune-market --keep-days 7 --batch 1000
+python quantedge.py --mode paper prune-market --keep-days 7 --batch 1000 --apply
+```
+
+Run the existing collector or `export-postgres` before pruning. Retention removes only local raw quote and depth rows older than the requested window and verified against their committed counterparts in the configured PostgreSQL archive. Missing or different archive rows abort the operation. For depth, the cutoff retains two older snapshots per symbol and the intervening deltas needed to bridge the newer snapshot. Symbols without two eligible snapshots retain their local depth history. The default invocation previews one bounded batch. Apply can be repeated to retire the next batch. SQLite reuses freed pages and may keep the same file size. Latest quotes, dashboard snapshots, journal state and paper liquidity consumption are preserved.
+
+All 123 tests passed with the pinned dependencies and PostgreSQL 16.2. Tests verified backups with committed and uncommitted data, mode and overwrite guards, restore of pending orders, archive mismatch protection, and export and pruning across increasing cursors. Signed Testnet and live execution remain unverified.
+
+## Execution preflight in 0.16
 
 ## Execution preflight and database concurrency
 
