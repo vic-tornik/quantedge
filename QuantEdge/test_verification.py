@@ -23,12 +23,22 @@ class AcceptanceTests(unittest.TestCase):
         self.addCleanup(self.j.db.close)
         self.v = Venue()
         self.v.mode = "testnet"
-        self.v.request = Mock(side_effect=lambda *a: {"serverTime":time.time_ns() // 1000000})
+        self.trades = []
+        def request(method, path, params=None, signed=False):
+            if path == "time":
+                return {"serverTime":time.time_ns() // 1000000}
+            if (method, path, signed) == ("GET", "myTrades", True):
+                return self.trades
+            raise AssertionError(path)
+        self.v.request = Mock(side_effect=request)
         self.v.validate_test_order = Mock()
         original_place = self.v.place
         def place(ticket):
             receipt = original_place(ticket)
             receipt.update(orderId=381, cummulativeQuoteQty="8", fills=[{"commission":"0.008"}])
+            self.trades[:] = [{"id":15,"orderId":381,"symbol":ticket["symbol"],"isBuyer":True,
+                               "qty":receipt["executedQty"],"quoteQty":"8","commission":"0.008",
+                               "commissionAsset":"USDT","time":1}]
             return receipt
         self.v.place = Mock(side_effect=place)
         self.v.lookup = Mock(side_effect=lambda _: {k:v for k,v in self.v.result.items() if k != "fills"})
@@ -53,6 +63,10 @@ class AcceptanceTests(unittest.TestCase):
     def test_exercise_and_read_only_repeat(self):
         result = self.check("--exercise")
         self.assertEqual(result["status"], "FILLED")
+        self.assertTrue(result["ledger_verified"])
+        self.assertTrue(result["execution_observed"])
+        self.assertEqual(result["recorded_fills"],1)
+        self.assertEqual(result["commissions"],{"USDT":"0.008"})
         self.assertEqual(self.check("--ticket",result["ticket"]),result)
         self.assertEqual(self.v.lookup.call_count,2)
         self.v.place.assert_called_once()
@@ -64,6 +78,36 @@ class AcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(Fault,"conflicts"):
             self.check("--ticket",result["ticket"])
         self.v.place.assert_called_once()
+
+    def test_trade_history_delay_can_resume_from_the_ticket(self):
+        request = self.v.request.side_effect
+
+        def delayed(*args, **kwargs):
+            if args[1] == "myTrades":
+                return []
+            return request(*args, **kwargs)
+
+        self.v.request.side_effect = delayed
+        with self.assertRaisesRegex(Fault,"verify-testnet --ticket"):
+            self.check("--exercise")
+        ticket, = self.j.history()
+        self.assertEqual(ticket["status"],"FILLED")
+        self.v.request.side_effect = request
+        self.assertEqual(self.check("--ticket",ticket["id"])["recorded_fills"],1)
+        self.v.place.assert_called_once()
+
+    def test_zero_fill_receipt_does_not_claim_execution(self):
+        place = self.v.place.side_effect
+        def expire(ticket):
+            receipt = place(ticket)
+            receipt.update(status="EXPIRED",executedQty="0",cummulativeQuoteQty="0",fills=[])
+            return receipt
+        self.v.place.side_effect = expire
+        result = self.check("--exercise")
+        self.assertTrue(result["ledger_verified"])
+        self.assertFalse(result["execution_observed"])
+        self.assertEqual(result["recorded_fills"],0)
+        self.assertEqual(result["commissions"],{})
 
     def test_bad_clock_blocks_auth(self):
         self.v.request.side_effect = None

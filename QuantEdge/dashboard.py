@@ -214,8 +214,9 @@ def page(journal):
             f"<code>python quantedge.py --mode {esc(journal.mode)} reconcile</code></div>"
         )
     mode = esc(journal.mode.upper())
-    state = "Paused" if paused else "On hold" if attention else "Enabled"
-    state_class = "warn" if paused or attention else "good"
+    restore_review = journal.config("restore_review_pending") == "1"
+    state = "Restore review" if restore_review else "Paused" if paused else "On hold" if attention else "Enabled"
+    state_class = "warn" if restore_review or paused or attention else "good"
     now = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M:%S UTC")
     html = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

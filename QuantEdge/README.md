@@ -1,4 +1,27 @@
-# QuantEdge Spot 0.17
+# QuantEdge Spot 0.18
+
+## Testnet acceptance and exchange-journal restore
+
+The Testnet verifier now checks both the terminal receipt and the trade ledger for the same ticket. It imports verified fills, reports their count and sums commissions by asset. A terminal receipt with zero executed quantity reports `execution_observed: false`. An accepted order with zero fills verifies the order path. A positive executed quantity with `ledger_verified: true` also verifies the fill path.
+
+```sh
+python quantedge.py --mode testnet verify-testnet --public-only
+python quantedge.py --mode testnet verify-testnet
+# Explicit virtual order exercise
+python quantedge.py --mode testnet verify-testnet --exercise
+# Recheck the same order after a timeout, delayed fill history or restart
+python quantedge.py --mode testnet verify-testnet --ticket TICKET_ID
+```
+
+Run the public and signed validation checks in order. The signed validation uses `QE_TESTNET_KEY` and `QE_TESTNET_SECRET` from your local environment. Each `--exercise` invocation attempts one new virtual order. Keep the printed ticket ID and use `--ticket` for subsequent checks on that order.
+
+New Testnet and live journal restores require an operator review before enabling submissions. Review exchange activity since the backup, resolve outstanding local orders, and verify their fills. Use `resume --confirm-restored` in the restored journal's mode after completing the review. QuantEdge checks the signed account identity and the restored journal's pending orders and fills before releasing the pause. The confirmation records your review. It does not reconstruct orders missing from the backup.
+
+### Verification and remaining milestones
+
+All 126 tests passed from the extracted release with pinned dependencies and PostgreSQL 16.2. New coverage checks delayed trade history recovery, zero-fill orders, and the restored-account review. The public Testnet clock responded in about 6.6 seconds and exceeded the existing timing guard. Signed Testnet acceptance requires credentials and a connection within that timing limit. Real-money execution remains unverified. Authenticated multi-user controls, distributed workers and cross-venue strategies remain outside the current single-operator release.
+
+## Journal maintenance in 0.17
 
 ## Journal backup, restore and market retention
 

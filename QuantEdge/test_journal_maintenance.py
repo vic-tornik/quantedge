@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from engine import Desk, Fault, Journal
 from foundation import export_postgres, ingest_quote
-from journal_maintenance import backup, prune_market, restore, verify_backup
+from journal_maintenance import backup, prune_market, restore, resume, verify_backup
 from test_quantedge import Venue
 
 
@@ -54,10 +54,30 @@ class JournalMaintenanceTests(unittest.TestCase):
             self.assertEqual(restored.config("restored_from_analytics"),"old-analytics-scope")
             self.assertEqual(restored.db.execute("SELECT count(*) FROM market_latest").fetchone()[0],0)
             self.assertEqual(restored.db.execute("SELECT count(*) FROM market_events").fetchone()[0],1)
-            with self.assertRaisesRegex(Fault,"outstanding"):
-                restored.set("paused","0")
+            with self.assertRaisesRegex(Fault,"pending restored orders"):
+                resume(restored,Venue(),True)
+            with self.assertRaisesRegex(Fault,"requires review"):
                 other = Desk(restored,Venue()).preview("BTCUSDT","BUY","0.08","100")["id"]
                 Desk(restored,Venue()).submit(other)
+
+    def test_restored_exchange_review_checks_identity_and_preserves_pause(self):
+        self.journal.set("account","42")
+        archived = self.root/"testnet-backup.sqlite"
+        backup("testnet",self.root/"original",archived)
+        recovered = self.root/"recovered"
+        restore("testnet",archived,recovered)
+        journal = Journal("testnet",recovered)
+        venue = Venue()
+        with closing(journal.db):
+            with self.assertRaisesRegex(Fault,"confirm-restored"):
+                resume(journal,venue,False)
+            venue.uid = "99"
+            with self.assertRaisesRegex(Fault,"different exchange account"):
+                resume(journal,venue,True)
+            self.assertEqual(journal.config("paused"),"1")
+            venue.uid = "42"
+            self.assertFalse(resume(journal,venue,True)["submissions_paused"])
+            self.assertEqual(journal.config("restore_review_pending"),"0")
 
     def test_backup_and_restore_never_overwrite_and_enforce_mode(self):
         archived = self.root/"copy.sqlite"

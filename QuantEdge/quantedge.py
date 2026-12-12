@@ -136,7 +136,9 @@ def parser():
     c = cmd.add_parser("status")
     c.add_argument("id")
     cmd.add_parser("pause", help="persistently block new submissions for this mode")
-    cmd.add_parser("resume")
+    resume = cmd.add_parser("resume")
+    resume.add_argument("--confirm-restored", action="store_true",
+                        help="confirm that you reviewed exchange activity since the backup")
     return p
 
 
@@ -215,7 +217,9 @@ def run(args):
         if args.action == "depth":
             return depth_view(journal)
         if args.action == "health":
-            return {"mode":journal.mode,"components":health_view(journal),"markets":market_view(journal)}
+            return {"mode":journal.mode,"components":health_view(journal),"markets":market_view(journal),
+                    "submissions_paused":journal.config("paused") == "1",
+                    "restore_review_pending":journal.config("restore_review_pending") == "1"}
         if args.action == "collect":
             from collector import collect
             if not 2 <= args.stale_seconds <= 60:
@@ -250,10 +254,12 @@ def run(args):
             return desk.status(args.id)
         if args.action == "orders":
             return journal.history()
-        if args.action in ("pause", "resume"):
-            paused = args.action == "pause"
-            journal.set("paused", "1" if paused else "0")
-            return {"mode": args.mode, "submissions_paused": paused}
+        if args.action == "pause":
+            journal.set("paused", "1")
+            return {"mode": args.mode, "submissions_paused": True}
+        if args.action == "resume":
+            from journal_maintenance import resume
+            return resume(journal, venue, args.confirm_restored)
         if args.action == "signal":
             bars = candles(venue, args.symbol)
             return {"symbol": args.symbol, "strategy": args.strategy, "bar_open_ms": bars[-1][0],

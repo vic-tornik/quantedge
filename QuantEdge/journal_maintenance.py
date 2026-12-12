@@ -100,6 +100,8 @@ def restore(mode, path, destination):
                 db.execute("INSERT OR REPLACE INTO config VALUES('restored_from_analytics',?)",previous)
             db.executemany("INSERT OR REPLACE INTO config VALUES(?,?)",
                            [("paused","1"),("stream_state","stopped"),("analytics_instance",uuid.uuid4().hex)])
+            if mode != "paper":
+                db.execute("INSERT OR REPLACE INTO config VALUES('restore_review_pending','1')")
             db.execute("""UPDATE orders SET status='REJECTED',result=?
                           WHERE status='PREVIEW' AND sent IS NULL""",
                        ("Preview invalidated after journal restore.",))
@@ -112,7 +114,31 @@ def restore(mode, path, destination):
         destination.mkdir(mode=0o700)
         publish_file(staged,destination/staged.name)
         sync_directory(destination.parent)
-    return {**info,"state_directory":str(destination),"submissions_paused":True}
+    return {**info,"state_directory":str(destination),"submissions_paused":True,
+            "restore_review_pending":mode != "paper"}
+
+
+def resume(journal, venue, confirm_restored):
+    from foundation import unverified_order_count
+    from loss_limits import exchange_marker
+    reviewing = journal.config("restore_review_pending") == "1"
+    uid = None
+    if reviewing:
+        if not confirm_restored:
+            raise Fault("Review post-backup exchange activity before running resume --confirm-restored.")
+        uid = venue.identity()
+    with journal.lock():
+        if journal.config("restore_review_pending") == "1":
+            if uid is None:
+                raise Fault("Exchange restore review is pending.")
+            if journal.config("account", uid) != uid:
+                raise Fault("Restored journal belongs to a different exchange account.")
+            if exchange_marker(journal)[1] or unverified_order_count(journal):
+                raise Fault("Resolve pending restored orders and verify their fills before resuming.")
+            journal.set("account", uid)
+            journal.set("restore_review_pending", "0")
+        journal.set("paused", "0")
+    return {"mode":journal.mode,"submissions_paused":False}
 
 
 def quote_contents(row):

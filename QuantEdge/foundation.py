@@ -158,12 +158,16 @@ def exchange_trades(venue, ticket, receipt):
     return trades
 
 
-def sync_fills(journal, venue, locked=False, incremental=False):
+def sync_fills(journal, venue, locked=False, incremental=False, *, ticket_id=None):
     # All orders are scanned so a restart or a receipt overwritten by lookup cannot lose fills.
     query = "SELECT o.* FROM orders o WHERE o.sent IS NOT NULL"
     if incremental and journal.mode != "paper":
         query += " AND NOT EXISTS (SELECT 1 FROM verified_fills v WHERE v.ticket=o.id AND v.receipt=o.result)"
-    orders = [dict(r) for r in journal.db.execute(query + " ORDER BY o.sent,o.rowid")]
+    params = ()
+    if ticket_id is not None:
+        query += " AND o.id=?"
+        params = (ticket_id,)
+    orders = [dict(r) for r in journal.db.execute(query + " ORDER BY o.sent,o.rowid", params)]
     if journal.mode != "paper":
         uid = venue.identity()
         with (nullcontext() if locked else journal.lock()):

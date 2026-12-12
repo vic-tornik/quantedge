@@ -4,13 +4,14 @@ import time
 from decimal import Decimal as D
 
 from engine import TERMINAL, Fault, amount, check_market, dec, limits
+from foundation import sync_fills
 
 
 def verify(desk, args, report):
     if desk.j.mode != "testnet" or desk.venue.mode != "testnet":
         raise Fault("Run with --mode testnet.")
     if args.ticket:
-        return verify_receipt(desk, args.ticket)
+        return verify_execution(desk, args.ticket)
 
     start_ms = time.time_ns() // 1_000_000
     server_ms = int(desk.venue.request("GET", "time")["serverTime"])
@@ -41,7 +42,7 @@ def verify(desk, args, report):
     report({"stage": "testnet_submission", "ticket": ticket["id"], "status": result["status"]})
     if result["status"] == "REJECTED":
         raise Fault("Testnet submission rejected. Inspect the ticket with status.")
-    return verify_receipt(desk, ticket["id"])
+    return verify_execution(desk, ticket["id"])
 
 
 def verify_receipt(desk, oid):
@@ -68,3 +69,24 @@ def verify_receipt(desk, oid):
         raise Fault(f"Ticket {oid} is still active. Repeat verify-testnet --ticket {oid}.")
     return {"verified": "terminal order retrieved from Testnet", "ticket": oid,
             "status": receipt["status"], "executed_qty": receipt["executedQty"]}
+
+
+def verify_execution(desk, oid):
+    result = verify_receipt(desk, oid)
+    try:
+        sync_fills(desk.j, desk.venue, ticket_id=oid)
+    except (Fault, ArithmeticError, KeyError, TypeError, OSError) as error:
+        raise Fault(f"Could not verify fills for {oid}. Use verify-testnet --ticket {oid} to retry. ({type(error).__name__})") from None
+    with desk.j.lock():
+        row = desk.j.db.execute("""SELECT o.status,o.result FROM orders o
+            JOIN verified_fills v ON v.ticket=o.id AND v.receipt=o.result WHERE o.id=?""", (oid,)).fetchone()
+        if row is None or row["status"] != result["status"]:
+            raise Fault(f"Fill verification is pending for {oid}. Retry with --ticket {oid}.")
+        fills = 0
+        fees = {}
+        for item in desk.j.db.execute("SELECT commission,commission_asset FROM recorded_fills WHERE ticket=?", (oid,)):
+            asset = item["commission_asset"]
+            fees[asset] = fees.get(asset, D(0)) + D(item["commission"])
+            fills += 1
+        return {**result, "ledger_verified": True, "execution_observed": D(result["executed_qty"]) > 0,
+                "recorded_fills": fills, "commissions": {asset:dec(fee) for asset,fee in fees.items()}}

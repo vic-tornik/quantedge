@@ -262,6 +262,8 @@ class Desk:
         ticket = self.j.row(oid)
         if ticket["status"] != "PREVIEW":
             raise Fault(f"Order is already {ticket['status']}. Use status; do not submit again.")
+        if self.j.config("restore_review_pending") == "1":
+            raise Fault("Restored exchange journal requires review before submission.")
         if self.j.config("paused") == "1":
             raise Fault("Submissions paused.")
         if self.j.db.execute("SELECT 1 FROM orders WHERE status NOT IN ('PREVIEW','FILLED','EXPIRED','EXPIRED_IN_MATCH','CANCELED','REJECTED') LIMIT 1").fetchone():
